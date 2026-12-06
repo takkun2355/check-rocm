@@ -2,10 +2,11 @@
 
 Radeon 780M (`gfx1103`)向けのWindows ROCm/HIP診断ツールです。RustのCLIとHIP/C++検査部を同じ実行ファイルにまとめています。起動用ファイルを実行すれば、必要なコンパイルから診断の開始まで進みます。
 もしかしたら他のやつでもできるかもしれません。
+releaseのexeだけでも起動できます。（たぶん）
 
 ## 起動方法
 
-Rust/Cargoと、`C:\ROCm-Test\.venv` にあるROCm SDKおよび`hipcc`が必要です。
+Rust/Cargoと、ROCm SDKおよび`hipcc`が必要です。
 
 ```powershell
 cd C:\Users\takku\Documents\bots\unkoman_bot\check-rocm
