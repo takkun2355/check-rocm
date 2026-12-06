@@ -9,7 +9,7 @@ releaseのexeだけでも起動できます。（たぶん）
 Rust/Cargoと、ROCm SDKおよび`hipcc`が必要です。
 
 ```powershell
-cd C:\Users\takku\Documents\bots\unkoman_bot\check-rocm
+cd C:\Users\"username"\check-rocm
 .\run.bat
 ```
 
