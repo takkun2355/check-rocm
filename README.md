@@ -21,28 +21,30 @@ cd C:\Users\takku\Documents\bots\unkoman_bot\check-rocm
 
 | モード | 実行項目 | 用途 |
 |---|---:|---|
-| 重い | 75 | 追加の演算、転送、メモリ経路も含む全検査 |
-| 通常 | 50 | 基本検査と上限付きベンチマーク |
-| 軽い | 25 | 起動、基本機能、短い計算の確認 |
+| 重い | 102 | 全検査、追加の演算、転送、API確認を含む |
+| 通常 | 65 | 基本検査と上限付きベンチマーク |
+| 軽い | 35 | 起動、基本機能、複数の短い計算経路を確認 |
 
-引数なしで対話入力できる端末から起動すると選択メニューを表示します。非対話実行では通常モードを使います。各検査が失敗または非対応でも、選んだモードの残りを続けます。結果表示後は何かキーを押すまで画面を閉じません。
+引数なしで対話入力できる端末から起動すると選択メニューを表示します。選択後と検査終了後に画面を切り替えます。非対話実行では通常モードを使います。各検査が失敗または非対応でも、選んだモードの残りを続けます。
 
-進行表示には進行バー、区分と現在の検査名、経過時間、完了済み検査の実測ペースから更新する残り予想時間を表示します。レポートは`reports`にJSONとMarkdownで保存します。軽い版は未実行の50項目、通常版は未実行の25項目も`UNRUN`としてレポートに残します。
+実行中は同じ画面を更新し、オレンジ色の経過時間と予想残り時間、現在の区分と検査名、処理内容、緑と灰色の進行バー、完了した検査を表示します。結果一覧は状態別に色分けします。終了時に`l`を入力すると、開始から終了までの全ログをターミナルに表示します。そのあと何かキーを押すと終了します。別のキーならログを展開せず終了します。レポートは`reports`にJSONとMarkdownで保存します。軽い版は未実行の67項目、通常版は未実行の37項目も`UNRUN`としてレポートに残します。
 
 ## 検査内容
 
 | 区分 | 主な確認 |
 |---|---|
 | Environment | Windows/x64、Rust/Cargo、Python仮想環境、ROCmパッケージ、hipcc |
+| System Resources | Windows物理メモリの合計/空きスナップショット、利用可能なCPUワーカー数 |
 | GPU / Runtime | HIPデバイス列挙、GPU名、gfx1103、実行制限、`hipInfo`、runtime/driver API |
-| Memory | HIP可視メモリ、小容量および64MiBの確保・転送、allocation cycle、managed memory、async/pinned、2D/3D転送、ホストページ登録、境界・パターン確認、段階的な16/32/64MiB確保 |
+| Compatibility | HIP helperのビルド、Windows HIP AIスタック対応、llama.cpp HIPバックエンド |
+| Memory | HIP可視メモリ、モードに応じた確保・転送、allocation cycle、managed memory、async/pinned、2D/3D転送、ホストページ登録、境界・パターン確認、16/32/64MiBの段階的な確保 |
 | Compute / Precision | FP32加算・積・sqrt・FMA・集約、FP16/BF16/FP64、32/64-bit演算とatomic、workgroup共有メモリ |
-| Parallel Features | wave shuffle、grid-stride、複数stream、event依存、32/64/256/1024スレッドの起動 |
+| Parallel Features | wave shuffle、grid-stride、複数stream、event依存、32/256/1024スレッドの起動 |
 | Performance | 上限付きD2D/H2D/D2H帯域、FP32 FMA、kernel launch latency |
 | ROCm Libraries | hipBLAS/rocBLAS/FFT/Sparse/Solver/Random系DLLのロードとAPIシンボル |
-| AI Inference | Windows AIライブラリ対応、Python推論パッケージ、llama.cpp HIPデバイス、任意のローカル推論 |
+| AI Inference | Python推論パッケージ、任意のローカル推論 |
 
-重い版では、一種類の検査をそのまま繰り返すのではなく、2D/3D転送、ページ登録、演算方式、workgroup規模、別方向の転送ベンチマークなど別の経路を検査します。メモリ負荷は16MiB、32MiB、64MiBの順に進め、1項目あたりのピークを128MiB以内に抑えます。全RAM/全GPUメモリの確保、長時間ストレス、無期限ループは行いません。
+各モードで計算要素数や反復数を増やします。HIP負荷倍率は軽い2倍、通常4倍、重い8倍です。重い版では一種類を同じ形で繰り返さず、2D/3D転送、ページ登録、異なる演算方式、workgroup規模、転送方向など別の経路も検査します。ROCmライブラリはDLLのロードだけでなく、各ライブラリの別APIシンボルも確認します。通常のメモリ整合性検査ではGPUバッファ合計を最大64MiBに抑え、混合サイズ検査では16+32+64MiBのバッファを同時に確保します（112MiB、1検査128MiB上限）。全RAM/全GPUメモリの確保や無期限のストレスは行いません。ベンチマークも16MiB単位の有限回数で実行します。実際の所要時間はGPU/ドライバーや同時使用状況により変わります。
 
 ## 判定とスコア
 
@@ -50,14 +52,16 @@ cd C:\Users\takku\Documents\bots\unkoman_bot\check-rocm
 
 | 区分 | 重み |
 |---|---:|
-| Environment | 10% |
-| GPU / Runtime | 20% |
+| Environment | 9% |
+| System Resources | 5% |
+| GPU / Runtime | 18% |
+| Compatibility | 8% |
 | Memory | 15% |
 | Compute / Precision | 15% |
 | Parallel Features | 10% |
-| Performance | 10% |
-| ROCm Libraries | 10% |
-| AI Inference | 10% |
+| Performance | 8% |
+| ROCm Libraries | 7% |
+| AI Inference | 5% |
 
 境界はBADが40未満、FAIRが40以上60未満、GOODが60以上75未満、EXCELLENTが75以上95未満、PERFECTが95以上です。対象がない区分は総合点から除外します。
 

@@ -4,7 +4,8 @@ use std::fs;
 use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{mpsc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 #[cfg(not(windows))]
@@ -63,15 +64,40 @@ struct Progress {
     total: usize,
     category: &'static str,
     title: &'static str,
-    elapsed_before: Duration,
     check_started: Instant,
     seconds_per_check: f64,
 }
+
+#[derive(Clone)]
+struct FinishedRow {
+    category: String,
+    title: String,
+    status: Status,
+}
+
+#[derive(Clone)]
+struct LiveUi {
+    interactive: bool,
+    started: Instant,
+    total: usize,
+    mode: &'static str,
+    sdk_root: String,
+    progress: Option<Progress>,
+    inner_percent: f64,
+    message: String,
+    finished: Vec<FinishedRow>,
+}
+
+static LIVE_UI: OnceLock<Mutex<LiveUi>> = OnceLock::new();
+static LIVE_UI_STOP: AtomicBool = AtomicBool::new(false);
+static RUN_LOG: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 
 #[derive(Clone, Copy)]
 enum Kind {
     HostOs,
     HostArch,
+    SystemMemory,
+    CpuConcurrency,
     RustToolchain,
     PythonEnvironment,
     SdkPackages,
@@ -118,15 +144,17 @@ struct CommandOutput {
     timed_out: bool,
 }
 
-const CATEGORY_WEIGHTS: [(&str, f64); 8] = [
-    ("Environment", 10.0),
-    ("GPU / Runtime", 20.0),
+const CATEGORY_WEIGHTS: [(&str, f64); 10] = [
+    ("Environment", 9.0),
+    ("System Resources", 5.0),
+    ("GPU / Runtime", 18.0),
+    ("Compatibility", 8.0),
     ("Memory", 15.0),
     ("Compute / Precision", 15.0),
     ("Parallel Features", 10.0),
-    ("Performance", 10.0),
-    ("ROCm Libraries", 10.0),
-    ("AI Inference", 10.0),
+    ("Performance", 8.0),
+    ("ROCm Libraries", 7.0),
+    ("AI Inference", 5.0),
 ];
 
 static EMBEDDED_HIP_BACKEND: &[u8] =
@@ -184,9 +212,9 @@ Usage: run.bat [--light|--normal|--heavy] [--sdk-root PATH] [--output-dir PATH]\
                [--json PATH] [--report PATH] [--model LOCAL_GGUF]\n\
 \n\
 No mode argument opens the selection menu; non-interactive runs use normal.\n\
---light     Run 25 quick checks; remaining checks show UNRUN.\n\
---normal    Run the standard 50 checks (default).\n\
---heavy     Run all 75 checks, including additional bounded diagnostics.\n\
+--light     Run 35 quick checks; remaining checks show UNRUN.\n\
+--normal    Run the standard 65 checks (default).\n\
+--heavy     Run all 102 checks, including additional bounded diagnostics.\n\
 --sdk-root  ROCm Python SDK root (default: C:\\ROCm-Test).\n\
 --model     Optional local GGUF model for a short llama.cpp HIP inference check.\n\
              No model is downloaded. Models larger than 2 GiB are not run.\n\
@@ -201,9 +229,9 @@ fn choose_mode() -> Mode {
         return Mode::Normal;
     }
     println!("\n実行モードを選択してください:");
-    println!("  1) 重い  — 75項目");
-    println!("  2) 通常  — 50項目 (既定)");
-    println!("  3) 軽い  — 25項目");
+    println!("  1) 重い  — 102項目");
+    println!("  2) 通常  — 65項目 (既定)");
+    println!("  3) 軽い  — 35項目");
     loop {
         print!("選択 [2]: ");
         let _ = std::io::stdout().flush();
@@ -225,12 +253,84 @@ fn wait_for_key_if_interactive() {
     if !std::io::stdin().is_terminal() {
         return;
     }
-    print!("\n結果を確認したら何かキーを押して終了してください...");
+    print!("\n何かキーを入力して終了してください...（l = 全ログを表示）: ");
     let _ = std::io::stdout().flush();
-    unsafe {
-        _getch();
+    let key = unsafe { _getch() };
+    if key == b'l' as i32 || key == b'L' as i32 {
+        print_run_log();
+        print!("\nログを確認したら、何かキーを押して終了してください...");
+        let _ = std::io::stdout().flush();
+        unsafe {
+            _getch();
+        }
     }
     println!();
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct MemoryStatusEx {
+    length: u32,
+    memory_load: u32,
+    total_phys: u64,
+    avail_phys: u64,
+    total_page_file: u64,
+    avail_page_file: u64,
+    total_virtual: u64,
+    avail_virtual: u64,
+    avail_extended_virtual: u64,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
+    fn GetStdHandle(handle: u32) -> *mut std::ffi::c_void;
+    fn GetConsoleMode(handle: *mut std::ffi::c_void, mode: *mut u32) -> i32;
+    fn SetConsoleMode(handle: *mut std::ffi::c_void, mode: u32) -> i32;
+}
+
+#[cfg(windows)]
+fn enable_ansi_console() -> bool {
+    const STD_OUTPUT_HANDLE: u32 = (-11_i32) as u32;
+    const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
+    unsafe {
+        let handle = GetStdHandle(STD_OUTPUT_HANDLE);
+        let mut mode = 0;
+        !handle.is_null()
+            && GetConsoleMode(handle, &mut mode) != 0
+            && SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0
+    }
+}
+
+#[cfg(not(windows))]
+fn enable_ansi_console() -> bool {
+    true
+}
+
+#[cfg(windows)]
+fn windows_memory_snapshot() -> Result<(u64, u64), String> {
+    let mut status = MemoryStatusEx {
+        length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        memory_load: 0,
+        total_phys: 0,
+        avail_phys: 0,
+        total_page_file: 0,
+        avail_page_file: 0,
+        total_virtual: 0,
+        avail_virtual: 0,
+        avail_extended_virtual: 0,
+    };
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+        Err("GlobalMemoryStatusEx failed".to_owned())
+    } else {
+        Ok((status.total_phys, status.avail_phys))
+    }
+}
+
+#[cfg(not(windows))]
+fn windows_memory_snapshot() -> Result<(u64, u64), String> {
+    Err("physical memory snapshot is available only on Windows".to_owned())
 }
 
 #[cfg(windows)]
@@ -242,12 +342,30 @@ extern "C" {
 #[cfg(not(windows))]
 fn wait_for_key_if_interactive() {
     if std::io::stdin().is_terminal() {
-        print!("\n結果を確認したら何かキーを押して終了してください...");
+        print!("\n何かキーを入力して終了してください...（l = 全ログを表示）: ");
         let _ = std::io::stdout().flush();
         let mut key = [0_u8; 1];
         let _ = std::io::stdin().read(&mut key);
+        if key[0] == b'l' || key[0] == b'L' {
+            print_run_log();
+            print!("\nログを確認したら、何かキーを押して終了してください...");
+            let _ = std::io::stdout().flush();
+            let _ = std::io::stdin().read(&mut key);
+        }
         println!();
     }
+}
+
+fn print_run_log() {
+    println!("\n==================== 全ログ ====================");
+    if let Some(log) = RUN_LOG.get() {
+        for line in log.lock().unwrap_or_else(|error| error.into_inner()).iter() {
+            println!("{line}");
+        }
+    } else {
+        println!("ログはありません。");
+    }
+    println!("================== ログ終わり ==================\n");
 }
 
 fn materialize_hip_backend() -> Result<PathBuf, String> {
@@ -306,7 +424,17 @@ fn make_tasks() -> Vec<Task> {
             kind: Kind::HipCompiler,
         },
         Task {
-            category: "GPU / Runtime",
+            category: "System Resources",
+            title: "Windows physical memory headroom",
+            kind: Kind::SystemMemory,
+        },
+        Task {
+            category: "System Resources",
+            title: "Available CPU worker threads",
+            kind: Kind::CpuConcurrency,
+        },
+        Task {
+            category: "Compatibility",
             title: "HIP backend compiled for gfx1103",
             kind: Kind::HipBackendBuild,
         },
@@ -319,6 +447,11 @@ fn make_tasks() -> Vec<Task> {
             category: "GPU / Runtime",
             title: "GPU execution limits",
             kind: Kind::Hip("device-limits"),
+        },
+        Task {
+            category: "GPU / Runtime",
+            title: "Device properties match attribute queries",
+            kind: Kind::Hip("device-attributes"),
         },
         Task {
             category: "GPU / Runtime",
@@ -342,8 +475,23 @@ fn make_tasks() -> Vec<Task> {
         },
         Task {
             category: "Memory",
-            title: "Quick 4 MiB allocation and transfer",
+            title: "Mode-scaled allocation and transfer",
             kind: Kind::Hip("memory-integrity-light"),
+        },
+        Task {
+            category: "Memory",
+            title: "Device pointer address-range query",
+            kind: Kind::Hip("pointer-range"),
+        },
+        Task {
+            category: "Memory",
+            title: "Repeated device memset pattern verification",
+            kind: Kind::Hip("memset-verify"),
+        },
+        Task {
+            category: "Memory",
+            title: "Pageable-host bytewise transfer integrity",
+            kind: Kind::Hip("pageable-copy"),
         },
         Task {
             category: "Memory",
@@ -404,6 +552,36 @@ fn make_tasks() -> Vec<Task> {
             category: "Compute / Precision",
             title: "FP32 arithmetic kernel",
             kind: Kind::Hip("fp32"),
+        },
+        Task {
+            category: "Compute / Precision",
+            title: "FP32 dot product with block reduction",
+            kind: Kind::Hip("fp32-dot"),
+        },
+        Task {
+            category: "Compute / Precision",
+            title: "FP32 AXPY vector transform",
+            kind: Kind::Hip("fp32-axpy"),
+        },
+        Task {
+            category: "Compute / Precision",
+            title: "32-bit integer bitwise operations",
+            kind: Kind::Hip("int32-bitwise"),
+        },
+        Task {
+            category: "Compute / Precision",
+            title: "FP64 multiplication kernel",
+            kind: Kind::Hip("fp64-multiply"),
+        },
+        Task {
+            category: "Compute / Precision",
+            title: "Dynamic shared-memory reduction",
+            kind: Kind::Hip("shared-dynamic"),
+        },
+        Task {
+            category: "Compute / Precision",
+            title: "Global compare-and-swap atomics",
+            kind: Kind::Hip("atomic-cas"),
         },
         Task {
             category: "Compute / Precision",
@@ -479,6 +657,31 @@ fn make_tasks() -> Vec<Task> {
             category: "Parallel Features",
             title: "32-lane wave shuffle",
             kind: Kind::Hip("wave-shuffle"),
+        },
+        Task {
+            category: "Parallel Features",
+            title: "Two-dimensional grid indexing",
+            kind: Kind::Hip("grid-2d"),
+        },
+        Task {
+            category: "Parallel Features",
+            title: "Three-dimensional grid launch",
+            kind: Kind::Hip("launch-3d"),
+        },
+        Task {
+            category: "Parallel Features",
+            title: "Three independent non-blocking streams",
+            kind: Kind::Hip("streams-three"),
+        },
+        Task {
+            category: "Parallel Features",
+            title: "Kernel completion event timing",
+            kind: Kind::Hip("event-kernel"),
+        },
+        Task {
+            category: "GPU / Runtime",
+            title: "Valid kernel launch error-state APIs",
+            kind: Kind::Hip("launch-error-state"),
         },
         Task {
             category: "Parallel Features",
@@ -591,9 +794,59 @@ fn make_tasks() -> Vec<Task> {
             kind: Kind::LibrarySymbol(dll, symbol),
         });
     }
+    for (dll, symbol, title) in [
+        ("hipblas.dll", "hipblasSgemm", "hipBLAS SGEMM API export"),
+        ("rocblas.dll", "rocblas_sgemm", "rocBLAS SGEMM API export"),
+        (
+            "hipfft.dll",
+            "hipfftExecC2C",
+            "hipFFT complex execution API export",
+        ),
+        (
+            "hiprand.dll",
+            "hiprandGenerateUniform",
+            "hipRAND uniform generator API export",
+        ),
+        (
+            "hipsparse.dll",
+            "hipsparseCreate",
+            "hipSPARSE handle API export",
+        ),
+        (
+            "rocsparse.dll",
+            "rocsparse_create_handle",
+            "rocSPARSE handle API export",
+        ),
+        (
+            "hipsolver.dll",
+            "hipsolverCreate",
+            "hipSOLVER handle API export",
+        ),
+        (
+            "rocsolver.dll",
+            "rocsolver_create_handle",
+            "rocSOLVER handle API export",
+        ),
+        (
+            "hiprand.dll",
+            "hiprandGenerateNormal",
+            "hipRAND normal generator API export",
+        ),
+        (
+            "rocrand.dll",
+            "rocrand_generate_uniform",
+            "rocRAND uniform generator API export",
+        ),
+    ] {
+        tasks.push(Task {
+            category: "ROCm Libraries",
+            title,
+            kind: Kind::LibrarySymbol(dll, symbol),
+        });
+    }
     tasks.extend([
         Task {
-            category: "AI Inference",
+            category: "Compatibility",
             title: "Windows HIP AI-stack support",
             kind: Kind::WindowsAiLibraries,
         },
@@ -603,7 +856,7 @@ fn make_tasks() -> Vec<Task> {
             kind: Kind::AiFrameworks,
         },
         Task {
-            category: "AI Inference",
+            category: "Compatibility",
             title: "llama.cpp HIP device backend",
             kind: Kind::LlamaBackend,
         },
@@ -620,6 +873,8 @@ fn is_light_task(task: &Task) -> bool {
     match task.kind {
         Kind::HostOs
         | Kind::HostArch
+        | Kind::SystemMemory
+        | Kind::CpuConcurrency
         | Kind::RustToolchain
         | Kind::PythonEnvironment
         | Kind::SdkPackages
@@ -633,16 +888,24 @@ fn is_light_task(task: &Task) -> bool {
             check,
             "runtime"
                 | "device-limits"
+                | "device-attributes"
                 | "memory-info"
                 | "memory-integrity-light"
+                | "pointer-range"
+                | "memset-verify"
+                | "pageable-copy"
                 | "managed-memory"
                 | "async-copy"
                 | "pinned"
                 | "fp32"
+                | "fp32-dot"
+                | "fp32-axpy"
+                | "int32-bitwise"
+                | "fp64-multiply"
+                | "grid-2d"
+                | "event-kernel"
                 | "fp32-reduction"
                 | "fp16"
-                | "streams"
-                | "events"
         ),
         Kind::Library(dll) => matches!(dll, "hipblas.dll" | "rocblas.dll"),
         Kind::LibrarySymbol(_, _) | Kind::LlamaBackend => false,
@@ -672,6 +935,8 @@ fn is_heavy_only(task: &Task) -> bool {
                 | "launch-32"
                 | "launch-64"
                 | "launch-1024"
+                | "streams"
+                | "events"
                 | "stream-order"
                 | "bench-h2d"
                 | "bench-d2h"
@@ -679,7 +944,18 @@ fn is_heavy_only(task: &Task) -> bool {
         ),
         Kind::LibrarySymbol(dll, symbol) => matches!(
             (dll, symbol),
-            ("libhipblaslt.dll", "hipblasLtCreate") | ("rocfft.dll", "rocfft_setup")
+            ("libhipblaslt.dll", "hipblasLtCreate")
+                | ("rocfft.dll", "rocfft_setup")
+                | ("hipblas.dll", "hipblasSgemm")
+                | ("rocblas.dll", "rocblas_sgemm")
+                | ("hipfft.dll", "hipfftExecC2C")
+                | ("hiprand.dll", "hiprandGenerateUniform")
+                | ("hipsparse.dll", "hipsparseCreate")
+                | ("rocsparse.dll", "rocsparse_create_handle")
+                | ("hipsolver.dll", "hipsolverCreate")
+                | ("rocsolver.dll", "rocsolver_create_handle")
+                | ("hiprand.dll", "hiprandGenerateNormal")
+                | ("rocrand.dll", "rocrand_generate_uniform")
         ),
         _ => false,
     }
@@ -719,18 +995,7 @@ fn main() {
         .count();
     let start = Instant::now();
     let generated = timestamp_utc();
-    println!("check-rocm — Windows HIP/ROCm diagnostic");
-    println!("SDK root: {}", options.sdk_root.display());
-    println!(
-        "Catalog: {total} checks | running: {run_count} | mode: {}",
-        match options.mode {
-            Mode::Select => "select",
-            Mode::Light => "light",
-            Mode::Normal => "normal",
-            Mode::Heavy => "heavy",
-        }
-    );
-    println!("Scoring: PASS earns points; FAIL/UNSUPPORTED earn zero; N/A/UNRUN are excluded.");
+    let ui_handle = start_live_ui(start, run_count, options.mode, &options.sdk_root);
 
     let mut checks = Vec::with_capacity(total);
     let mut ai_packages = Vec::new();
@@ -738,18 +1003,21 @@ fn main() {
     let mut progress_index = 0;
     for task in &tasks {
         if !is_enabled(options.mode, task) {
+            let detail = match options.mode {
+                Mode::Select => unreachable!("selection menu resolves the mode"),
+                Mode::Light => "not run in light mode; excluded from score",
+                Mode::Normal => "heavy-only check; excluded from score in normal mode",
+                Mode::Heavy => unreachable!("heavy mode runs every task"),
+            };
+            log_event(format!(
+                "[UNRUN] {}: {} — {detail}",
+                task.category, task.title
+            ));
             checks.push(Check {
                 category: task.category.to_owned(),
                 title: task.title.to_owned(),
                 status: Status::Unrun,
-                detail: match options.mode {
-                    Mode::Select => unreachable!("selection menu resolves the mode"),
-                    Mode::Light => "not run in light mode; excluded from score".to_owned(),
-                    Mode::Normal => {
-                        "heavy-only check; excluded from score in normal mode".to_owned()
-                    }
-                    Mode::Heavy => unreachable!("heavy mode runs every task"),
-                },
+                detail: detail.to_owned(),
                 duration_ms: 0,
             });
             continue;
@@ -766,7 +1034,6 @@ fn main() {
             total: run_count,
             category: task.category,
             title: task.title,
-            elapsed_before,
             check_started: Instant::now(),
             seconds_per_check,
         };
@@ -790,10 +1057,16 @@ fn main() {
         });
     }
 
+    let interactive_ui = LIVE_UI.get().is_some_and(|lock| {
+        lock.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .interactive
+    });
+    stop_live_ui(ui_handle, interactive_ui);
     let summary = summarize(&checks);
     let duration = start.elapsed();
-    println!();
     print_summary(&summary, &checks, duration);
+    print_check_results(&checks);
 
     let stamp = generated
         .replace('-', "")
@@ -832,6 +1105,16 @@ fn main() {
     }
     println!("JSON: {}", json_path.display());
     println!("Report: {}", report_path.display());
+    log_event(format!(
+        "Summary: {} / {}",
+        summary.rating,
+        summary
+            .score
+            .map(|v| format!("{v:.1}/100"))
+            .unwrap_or_else(|| "N/A".to_owned())
+    ));
+    log_event(format!("JSON report: {}", json_path.display()));
+    log_event(format!("Markdown report: {}", report_path.display()));
 
     cleanup_hip_backend();
     wait_for_key_if_interactive();
@@ -872,6 +1155,34 @@ fn execute_task(
                 )
             }
         }
+        Kind::SystemMemory => match windows_memory_snapshot() {
+            Ok((total, available)) if total > 0 && available <= total => Outcome::new(
+                Status::Pass,
+                format!(
+                    "physical memory: {:.1} GiB total, {:.1} GiB available at check time",
+                    total as f64 / (1024.0_f64.powi(3)),
+                    available as f64 / (1024.0_f64.powi(3))
+                ),
+            ),
+            Ok(_) => Outcome::new(
+                Status::Fail,
+                "Windows returned an invalid physical memory snapshot",
+            ),
+            Err(error) => Outcome::new(Status::Unsupported, error),
+        },
+        Kind::CpuConcurrency => match thread::available_parallelism() {
+            Ok(count) => Outcome::new(
+                Status::Pass,
+                format!(
+                    "{} logical CPU workers are available to this process",
+                    count.get()
+                ),
+            ),
+            Err(error) => Outcome::new(
+                Status::Unsupported,
+                format!("could not determine available CPU concurrency: {error}"),
+            ),
+        },
         Kind::RustToolchain => {
             let cargo = option_env!("CARGO").unwrap_or("cargo");
             let rustc = run_command("rustc", &["--version"], Duration::from_secs(5));
@@ -935,7 +1246,7 @@ fn execute_task(
             Err(error) => Outcome::new(Status::Unsupported, error),
         },
         Kind::Hip(check) => {
-            let outcome = run_hip_backend(check, &options.sdk_root, progress);
+            let outcome = run_hip_backend(check, &options.sdk_root, progress, options.mode);
             if check == "runtime"
                 && outcome.status == Status::Pass
                 && !outcome.detail.contains("ARCH=gfx1103")
@@ -1111,7 +1422,7 @@ fn sdk_packages(root: &Path) -> Outcome {
     }
 }
 
-fn run_hip_backend(check: &str, sdk_root: &Path, progress: Progress) -> Outcome {
+fn run_hip_backend(check: &str, sdk_root: &Path, progress: Progress, mode: Mode) -> Outcome {
     let backend = match materialize_hip_backend() {
         Ok(path) => path,
         Err(error) => return Outcome::new(Status::Unsupported, error),
@@ -1120,7 +1431,15 @@ fn run_hip_backend(check: &str, sdk_root: &Path, progress: Progress) -> Outcome 
     command
         .arg("--check")
         .arg(check)
-        .env("ROCM_TEST_ROOT", sdk_root);
+        .env("ROCM_TEST_ROOT", sdk_root)
+        .env(
+            "CHECK_ROCM_PROFILE",
+            match mode {
+                Mode::Light => "light",
+                Mode::Select | Mode::Normal => "normal",
+                Mode::Heavy => "heavy",
+            },
+        );
     if let Ok(path) = env::var("PATH") {
         command.env("PATH", path);
     }
@@ -1453,57 +1772,242 @@ fn line_after(text: &str, key: &str) -> Option<String> {
     })
 }
 
-fn show_progress(progress: Progress, inner_percent: f64, message: &str) {
-    let fraction =
-        ((progress.index - 1) as f64 + inner_percent / 100.0) / progress.total.max(1) as f64;
-    let percent = (fraction * 100.0).clamp(0.0, 99.9);
-    let filled = (percent / 12.5).floor() as usize;
-    let bar = format!(
-        "{}{}",
-        "#".repeat(filled.min(8)),
-        "-".repeat(8usize.saturating_sub(filled))
-    );
-    let elapsed = progress.elapsed_before + progress.check_started.elapsed();
-    let remaining_checks = progress.total.saturating_sub(progress.index) as f64;
-    let remaining_current = progress.seconds_per_check * (1.0 - inner_percent / 100.0);
-    let eta = remaining_current + remaining_checks * progress.seconds_per_check;
-    let detail = if message == "checking" {
-        String::new()
-    } else if let Some((_, count)) = message.rsplit_once(' ') {
-        format!(" {count}")
-    } else {
-        format!(" {}", short_title(message))
+fn start_live_ui(
+    started: Instant,
+    total: usize,
+    mode: Mode,
+    sdk_root: &Path,
+) -> Option<thread::JoinHandle<()>> {
+    let interactive =
+        std::io::stdin().is_terminal() && std::io::stdout().is_terminal() && enable_ansi_console();
+    let mode_name = match mode {
+        Mode::Select => "select",
+        Mode::Light => "light",
+        Mode::Normal => "normal",
+        Mode::Heavy => "heavy",
     };
-    print!(
-        "\r[{percent:5.1}%][{bar}] 経過 {} / 予想残り {} | {}: {}{}   ",
-        clock_text(elapsed.as_secs_f64()),
-        clock_text(eta),
-        short_category(progress.category),
-        short_title(progress.title),
-        detail
+    let _ = RUN_LOG.set(Mutex::new(Vec::new()));
+    log_event(format!(
+        "check-rocm run started; mode={mode_name}; checks={total}"
+    ));
+    log_event(format!("SDK root: {}", sdk_root.display()));
+    let _ = LIVE_UI.set(Mutex::new(LiveUi {
+        interactive,
+        started,
+        total,
+        mode: mode_name,
+        sdk_root: sdk_root.display().to_string(),
+        progress: None,
+        inner_percent: 0.0,
+        message: "準備中".to_owned(),
+        finished: Vec::new(),
+    }));
+    if !interactive {
+        println!("check-rocm | mode: {mode_name} | running {total} checks");
+        return None;
+    }
+    print!("\x1b[2J\x1b[H");
+    let _ = std::io::stdout().flush();
+    LIVE_UI_STOP.store(false, Ordering::Relaxed);
+    Some(thread::spawn(|| {
+        let mut rendered_finished = 0usize;
+        while !LIVE_UI_STOP.load(Ordering::Relaxed) {
+            render_live_ui(&mut rendered_finished);
+            thread::sleep(Duration::from_secs(1));
+        }
+    }))
+}
+
+fn stop_live_ui(handle: Option<thread::JoinHandle<()>>, interactive: bool) {
+    LIVE_UI_STOP.store(true, Ordering::Relaxed);
+    if let Some(handle) = handle {
+        let _ = handle.join();
+    }
+    if interactive {
+        print!("\x1b[2J\x1b[H");
+        let _ = std::io::stdout().flush();
+    }
+}
+
+fn render_live_ui(rendered_finished: &mut usize) {
+    let Some(lock) = LIVE_UI.get() else { return };
+    let ui = lock
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    if !ui.interactive {
+        return;
+    }
+
+    let elapsed = ui.started.elapsed().as_secs_f64();
+    let eta = if let Some(progress) = ui.progress {
+        let current_check_elapsed = progress.check_started.elapsed().as_secs_f64();
+        (progress.seconds_per_check - current_check_elapsed).max(0.0)
+            + progress.seconds_per_check * progress.total.saturating_sub(progress.index) as f64
+    } else {
+        ui.total as f64
+    };
+    let progress_percent = ui
+        .progress
+        .map(|progress| {
+            (((progress.index - 1) as f64 + ui.inner_percent / 100.0)
+                / progress.total.max(1) as f64
+                * 100.0)
+                .clamp(0.0, 99.9)
+        })
+        .unwrap_or(0.0);
+    let bar_width = 40usize;
+    let filled = ((progress_percent / 100.0) * bar_width as f64).floor() as usize;
+    let (green, grey, reset, orange, white) = (
+        "\x1b[38;5;46m",
+        "\x1b[38;5;245m",
+        "\x1b[0m",
+        "\x1b[38;5;208m",
+        "\x1b[97m",
     );
+    let green_bar = "█".repeat(filled.min(bar_width));
+    let grey_bar = "█".repeat(bar_width.saturating_sub(filled));
+    let (current, category) = if let Some(progress) = ui.progress {
+        (progress.title, short_category(progress.category))
+    } else {
+        ("初期化", "SYS")
+    };
+    let current_index = ui.progress.map(|p| p.index).unwrap_or(0);
+    print!(
+        "\x1b[1;1H{white}check-rocm{reset} | {} mode | {}\x1b[K",
+        ui.mode, ui.sdk_root
+    );
+    print!(
+        "\x1b[2;1H{orange}経過時間 {} / 予想残り時間 {}{reset}\x1b[K",
+        clock_text(elapsed),
+        clock_text(eta)
+    );
+    print!(
+        "\x1b[3;1H{white}検証 {current_index:02}/{:02} | {category}: {current}{reset}\x1b[K",
+        ui.total
+    );
+    print!(
+        "\x1b[4;1H進行度 {:5.1}% [{green}{green_bar}{grey}{grey_bar}{reset}]\x1b[K",
+        progress_percent
+    );
+    print!("\x1b[5;1H状態: {}\x1b[K", one_line(&ui.message));
+    let visible = 14usize;
+    print!(
+        "\x1b[6;1H完了した検証: {}/{} | 画面表示は先頭14件（残りは結果画面）\x1b[K",
+        ui.finished.len(),
+        ui.total
+    );
+    let visible_finished = ui.finished.len().min(visible);
+    for index in *rendered_finished..visible_finished {
+        let row = &ui.finished[index];
+        print!(
+            "\x1b[{};1H  {}[{}]{reset} {grey}{}: {}{reset}\x1b[K",
+            7 + index,
+            status_color(row.status),
+            status_label(row.status),
+            short_category(&row.category),
+            one_line(&row.title)
+        );
+    }
+    *rendered_finished = visible_finished;
     let _ = std::io::stdout().flush();
 }
 
+fn show_progress(progress: Progress, inner_percent: f64, message: &str) {
+    if message == "checking" {
+        log_event(format!(
+            "[RUNNING] {}: {}",
+            progress.category, progress.title
+        ));
+    }
+    if let Some(lock) = LIVE_UI.get() {
+        let mut ui = lock.lock().unwrap_or_else(|error| error.into_inner());
+        ui.progress = Some(progress);
+        ui.inner_percent = inner_percent.clamp(0.0, 100.0);
+        ui.message = if message == "checking" {
+            "検査を開始".to_owned()
+        } else {
+            one_line(message)
+        };
+    }
+    if message != "checking" {
+        log_event(format!(
+            "[PROGRESS] {}: {} — {}",
+            short_category(progress.category),
+            progress.title,
+            one_line(message)
+        ));
+    } else if LIVE_UI.get().is_none_or(|lock| {
+        !lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .interactive
+    }) {
+        println!(
+            "[RUNNING] {}: {}",
+            short_category(progress.category),
+            progress.title
+        );
+    }
+}
+
 fn show_finished(progress: Progress, status: Status, detail: &str) {
-    let percent = progress.index as f64 * 100.0 / progress.total.max(1) as f64;
-    let filled = (percent / 12.5).floor() as usize;
-    let bar = format!(
-        "{}{}",
-        "#".repeat(filled.min(8)),
-        "-".repeat(8usize.saturating_sub(filled))
-    );
-    let elapsed = progress.elapsed_before + progress.check_started.elapsed();
-    let eta = progress.seconds_per_check * progress.total.saturating_sub(progress.index) as f64;
-    println!(
-        "\r[{percent:5.1}%][{bar}] 経過 {} / 予想残り {} | {:<11} {}: {} — {}",
-        clock_text(elapsed.as_secs_f64()),
-        clock_text(eta),
+    log_event(format!(
+        "[{}] {}: {} — {}",
         status.text(),
-        short_category(progress.category),
+        progress.category,
         progress.title,
         one_line(detail)
-    );
+    ));
+    if let Some(lock) = LIVE_UI.get() {
+        let mut ui = lock.lock().unwrap_or_else(|error| error.into_inner());
+        ui.finished.push(FinishedRow {
+            category: progress.category.to_owned(),
+            title: progress.title.to_owned(),
+            status,
+        });
+    }
+    if LIVE_UI.get().is_none_or(|lock| {
+        !lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .interactive
+    }) {
+        println!(
+            "[{}]  {}: {} — {}",
+            status.text(),
+            short_category(progress.category),
+            progress.title,
+            one_line(detail)
+        );
+    }
+}
+
+fn log_event(line: String) {
+    if let Some(log) = RUN_LOG.get() {
+        log.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(line);
+    }
+}
+
+fn status_label(status: Status) -> &'static str {
+    match status {
+        Status::Pass => "pass",
+        Status::Fail => "fail",
+        Status::Unsupported => "unsupported",
+        Status::Na => "n/a",
+        Status::Unrun => "unrun",
+    }
+}
+
+fn status_color(status: Status) -> &'static str {
+    match status {
+        Status::Pass => "\x1b[38;5;22m",
+        Status::Fail => "\x1b[38;5;196m",
+        Status::Unsupported => "\x1b[38;5;214m",
+        Status::Na | Status::Unrun => "\x1b[38;5;245m",
+    }
 }
 
 fn clock_text(seconds: f64) -> String {
@@ -1514,7 +2018,9 @@ fn clock_text(seconds: f64) -> String {
 fn short_category(category: &str) -> &'static str {
     match category {
         "Environment" => "ENV",
+        "System Resources" => "SYS",
         "GPU / Runtime" => "GPU",
+        "Compatibility" => "COMPAT",
         "Memory" => "RAM",
         "Compute / Precision" => "計算",
         "Parallel Features" => "並列",
@@ -1522,15 +2028,6 @@ fn short_category(category: &str) -> &'static str {
         "ROCm Libraries" => "ライブラリ",
         "AI Inference" => "AI",
         _ => "その他",
-    }
-}
-
-fn short_title(title: &str) -> String {
-    const MAX_CHARS: usize = 18;
-    if title.chars().count() <= MAX_CHARS {
-        title.to_owned()
-    } else {
-        format!("{}…", title.chars().take(MAX_CHARS - 1).collect::<String>())
     }
 }
 
@@ -1613,9 +2110,26 @@ fn rating_for(score: Option<f64>) -> &'static str {
 }
 
 fn print_summary(summary: &Summary, checks: &[Check], duration: Duration) {
+    let colored = std::io::stdout().is_terminal();
+    let rating_color = if !colored {
+        ""
+    } else {
+        match summary.rating {
+            "BAD" => "\x1b[38;5;196m",
+            "FAIR" => "\x1b[38;5;214m",
+            "GOOD" => "\x1b[38;5;39m",
+            "EXCELLENT" => "\x1b[38;5;46m",
+            "PERFECT" => "\x1b[38;5;22m",
+            _ => "\x1b[38;5;245m",
+        }
+    };
+    let reset = if colored { "\x1b[0m" } else { "" };
     println!("=== 結果 ===");
     match summary.score {
-        Some(score) => println!("評価: {}  |  {:.1}/100", summary.rating, score),
+        Some(score) => println!(
+            "評価: {rating_color}{}{reset}  |  {:.1}/100",
+            summary.rating, score
+        ),
         None => println!("評価: N/A  |  採点可能なチェックがありません"),
     }
     println!(
@@ -1633,6 +2147,27 @@ fn print_summary(summary: &Summary, checks: &[Check], duration: Duration) {
     if checks.iter().any(|c| c.status == Status::Fail) {
         println!(
             "一つ以上のチェックが失敗しました。詳細はJSONとMarkdownレポートを確認してください。"
+        );
+    }
+}
+
+fn print_check_results(checks: &[Check]) {
+    let colored = std::io::stdout().is_terminal();
+    let grey = if colored { "\x1b[38;5;245m" } else { "" };
+    let reset = if colored { "\x1b[0m" } else { "" };
+    println!("\n=== 全検証結果 ===");
+    for check in checks {
+        let color = if colored {
+            status_color(check.status)
+        } else {
+            ""
+        };
+        println!(
+            "{color}[{}]{reset} {grey}{}: {} — {}{reset}",
+            status_label(check.status),
+            short_category(&check.category),
+            check.title,
+            one_line(&check.detail)
         );
     }
 }
@@ -1712,7 +2247,7 @@ fn render_markdown(
     let mut out = format!("# ROCm / HIP 診断レポート\n\n- 実行日時 (UTC): `{generated}`\n- 所要時間: `{:.1} 秒`\n- 評価: **{}**\n- 総合スコア: **{}**\n- 採点対象: `{}` 件\n\n", duration.as_secs_f64(), summary.rating, summary.score.map(|v| format!("{v:.1}/100")).unwrap_or_else(|| "N/A".to_owned()), summary.scored);
     out.push_str("## 判定内訳\n\n| 状態 | 件数 | 採点 |\n|---|---:|---|\n");
     out.push_str(&format!("| PASS | {} | 加点 |\n| FAIL | {} | 0点 |\n| UNSUPPORTED | {} | 0点 |\n| N/A | {} | 除外 |\n| UNRUN | {} | 除外 |\n\n", summary.pass, summary.fail, summary.unsupported, summary.na, summary.unrun));
-    out.push_str("カテゴリごとにPASS率を計算し、チェック対象があるカテゴリだけを重み付け平均します。カテゴリ重みは環境10%、GPU/ランタイム20%、メモリ15%、計算/精度15%、並列10%、性能10%、ROCmライブラリ10%、AI推論10%です。評価境界はBAD <40、FAIR <60、GOOD <75、EXCELLENT <90、PERFECT >=90です。\n\n");
+    out.push_str("カテゴリごとにPASS率を計算し、チェック対象があるカテゴリだけを重み付け平均します。カテゴリ重みは環境9%、システム資源5%、GPU/ランタイム18%、互換性8%、メモリ15%、計算/精度15%、並列10%、性能8%、ROCmライブラリ7%、AI推論5%です。評価境界はBAD <40、FAIR <60、GOOD <75、EXCELLENT <95、PERFECT >=95です。\n\n");
     out.push_str("## カテゴリスコア\n\n| 区分 | 重み | スコア |\n|---|---:|---:|\n");
     for (category, weight) in CATEGORY_WEIGHTS {
         let value = summary
@@ -1904,15 +2439,15 @@ mod tests {
     }
 
     #[test]
-    fn three_profiles_cover_seventy_five_fifty_and_twenty_five_checks() {
+    fn profiles_have_thirty_five_sixty_five_and_one_hundred_two_checks() {
         let tasks = make_tasks();
-        assert_eq!(tasks.len(), 75);
+        assert_eq!(tasks.len(), 102);
         let light_count = tasks.iter().filter(|task| is_light_task(task)).count();
         let heavy_only_count = tasks.iter().filter(|task| is_heavy_only(task)).count();
         let normal_count = tasks.len() - heavy_only_count;
-        assert_eq!(light_count, 25);
-        assert_eq!(normal_count, 50);
-        assert_eq!(heavy_only_count, 25);
+        assert_eq!(light_count, 35);
+        assert_eq!(normal_count, 65);
+        assert_eq!(heavy_only_count, 37);
         assert!(light_count < tasks.len());
         assert!(tasks
             .iter()
@@ -1920,5 +2455,24 @@ mod tests {
         assert!(tasks
             .iter()
             .any(|task| task.title == "Cross-stream event dependency"));
+    }
+
+    #[test]
+    fn category_weights_sum_to_one_hundred() {
+        let total: f64 = CATEGORY_WEIGHTS.iter().map(|(_, weight)| weight).sum();
+        assert!((total - 100.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn every_declared_hip_check_has_a_backend_route() {
+        let backend = include_str!("../hip/backend.cpp");
+        for task in make_tasks() {
+            if let Kind::Hip(check) = task.kind {
+                assert!(
+                    backend.contains(&format!("check == \"{check}\"")),
+                    "missing HIP backend route for {check}"
+                );
+            }
+        }
     }
 }

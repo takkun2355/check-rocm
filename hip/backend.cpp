@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <iomanip>
 #include <iostream>
@@ -20,6 +21,13 @@
 #include <vector>
 
 namespace {
+
+int workload_scale() {
+  const char* profile = std::getenv("CHECK_ROCM_PROFILE");
+  if (profile && std::string(profile) == "heavy") return 8;
+  if (profile && std::string(profile) == "normal") return 4;
+  return 2;
+}
 
 enum class Status { Pass, Fail, Unsupported, Na };
 
@@ -208,6 +216,75 @@ __global__ void atomic_increment64(unsigned long long* value, int count) {
   if (i < count) atomicAdd(value, 1ULL);
 }
 
+__global__ void dot_product_blocks(const float* a, const float* b, float* partials, std::size_t n) {
+  __shared__ float values[256];
+  const unsigned int lane = threadIdx.x;
+  const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + lane;
+  values[lane] = index < n ? a[index] * b[index] : 0.0f;
+  __syncthreads();
+  for (unsigned int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+    if (lane < stride) values[lane] += values[lane + stride];
+    __syncthreads();
+  }
+  if (lane == 0) partials[blockIdx.x] = values[0];
+}
+
+__global__ void axpy_f32(const float* x, const float* y, float* out, float alpha, std::size_t n) {
+  const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) out[i] = alpha * x[i] + y[i];
+}
+
+__global__ void integer_bitwise32(const unsigned int* a, const unsigned int* b,
+                                  unsigned int* out, std::size_t n) {
+  const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) out[i] = (a[i] ^ b[i]) | (a[i] & (b[i] << 1));
+}
+
+__global__ void multiply_f64(const double* a, const double* b, double* out, std::size_t n) {
+  const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) out[i] = a[i] * b[i];
+}
+
+__global__ void write_grid_2d(float* output, std::size_t width, std::size_t height) {
+  const std::size_t x = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t y = static_cast<std::size_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+  if (x < width && y < height) output[y * width + x] = static_cast<float>(x) * 0.5f + static_cast<float>(y) * 2.0f;
+}
+
+__global__ void reduce_dynamic_shared(const float* input, float* partials, std::size_t n) {
+  extern __shared__ float values[];
+  const unsigned int lane = threadIdx.x;
+  const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + lane;
+  values[lane] = index < n ? input[index] : 0.0f;
+  __syncthreads();
+  for (unsigned int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+    if (lane < stride) values[lane] += values[lane + stride];
+    __syncthreads();
+  }
+  if (lane == 0) partials[blockIdx.x] = values[0];
+}
+
+__global__ void increment_compare_swap(unsigned int* value, int count) {
+  const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (i >= count) return;
+  unsigned int assumed = *value;
+  unsigned int observed = assumed;
+  do {
+    assumed = observed;
+    observed = atomicCAS(value, assumed, assumed + 1U);
+  } while (assumed != observed);
+}
+
+__global__ void write_grid_3d(unsigned int* output, unsigned int width,
+                              unsigned int height, unsigned int depth) {
+  const unsigned int x = blockIdx.x * blockDim.x + threadIdx.x;
+  const unsigned int y = blockIdx.y * blockDim.y + threadIdx.y;
+  const unsigned int z = blockIdx.z * blockDim.z + threadIdx.z;
+  if (x < width && y < height && z < depth) {
+    output[(static_cast<std::size_t>(z) * height + y) * width + x] = x + 3U * y + 7U * z;
+  }
+}
+
 __global__ void burn_fma(const float* input, float* output, std::size_t n, int rounds) {
   const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= n) return;
@@ -314,7 +391,7 @@ int run_memory_integrity(std::size_t hard_budget) {
   hipError_t status = hipMemGetInfo(&free_bytes, &total_bytes);
   if (status != hipSuccess) return emit(Status::Fail, hip_error("hipMemGetInfo", status));
   constexpr std::size_t min_budget = 1024ULL * 1024;
-  const std::size_t budget = std::min(hard_budget, free_bytes / 16);
+  const std::size_t budget = std::min({hard_budget, free_bytes / 16, 64ULL * 1024 * 1024});
   if (budget < min_budget) return emit(Status::Fail, "Less than 1 MiB is safely available for the bounded memory check");
   const std::size_t n = std::max<std::size_t>(1024, budget / (3 * sizeof(float)));
   const std::size_t bytes = n * sizeof(float);
@@ -349,7 +426,7 @@ int run_memory_integrity(std::size_t hard_budget) {
   }
   std::ostringstream out;
   out << "allocated and verified " << (3 * bytes / (1024 * 1024))
-      << " MiB total device buffers; requested cap is " << (hard_budget / (1024 * 1024)) << " MiB";
+      << " MiB total device buffers; effective per-check cap is " << (budget / (1024 * 1024)) << " MiB";
   return emit(Status::Pass, out.str());
 }
 
@@ -538,7 +615,7 @@ int run_allocation_cycles() {
 int run_managed_memory() {
   std::string error;
   if (!ensure_device(error)) return emit(Status::Fail, error);
-  constexpr std::size_t n = 1U << 18;
+  const std::size_t n = (1U << 18) * static_cast<std::size_t>(workload_scale());
   const std::size_t bytes = n * sizeof(float);
   float* values = nullptr;
   hipError_t status = hipMallocManaged(&values, bytes, hipMemAttachGlobal);
@@ -562,13 +639,13 @@ int run_managed_memory() {
   }
   status = hipFree(values);
   if (status != hipSuccess) return emit(Status::Fail, hip_error("managed-memory hipFree", status));
-  return emit(Status::Pass, "256K shared allocations were written by the host, updated by a kernel, and verified by the host");
+  return emit(Status::Pass, std::to_string(n) + " shared allocations were written by the host, updated by a kernel, and verified by the host");
 }
 
 int run_async_copy() {
   std::string error;
   if (!ensure_device(error)) return emit(Status::Fail, error);
-  constexpr std::size_t n = 1U << 18;
+  const std::size_t n = (1U << 18) * static_cast<std::size_t>(workload_scale());
   const std::size_t bytes = n * sizeof(float);
   float* host_in = nullptr;
   float* host_out = nullptr;
@@ -607,13 +684,13 @@ int run_async_copy() {
   (void)hipHostFree(host_out);
   if (status != hipSuccess) return emit(Status::Fail, hip_error("asynchronous H2D/kernel/D2H sequence", status));
   if (!matches) return emit(Status::Fail, "asynchronous copy output mismatch");
-  return emit(Status::Pass, "256K page-locked H2D and D2H transfers completed around a kernel in a non-blocking stream");
+  return emit(Status::Pass, std::to_string(n) + " page-locked H2D and D2H elements completed around a kernel in a non-blocking stream");
 }
 
 int run_f32() {
   std::string error;
   if (!ensure_device(error)) return emit(Status::Fail, error);
-  constexpr std::size_t n = 1U << 18;
+  const std::size_t n = (1U << 18) * static_cast<std::size_t>(workload_scale());
   const std::size_t bytes = n * sizeof(float);
   std::vector<float> a(n, 1.25f), b(n, 2.75f), c(n);
   DeviceBuffer<float> da(n), db(n), dc(n);
@@ -630,13 +707,13 @@ int run_f32() {
   if (status == hipSuccess) status = hipMemcpy(c.data(), dc.get(), bytes, hipMemcpyDeviceToHost);
   if (status != hipSuccess) return emit(Status::Fail, hip_error("FP32 kernel/copy", status));
   for (float value : c) if (std::fabs(value - 4.0f) > 1e-6f) return emit(Status::Fail, "FP32 vector add produced an incorrect value");
-  return emit(Status::Pass, "FP32 vector add verified across 262,144 elements");
+  return emit(Status::Pass, "FP32 vector add verified across " + std::to_string(n) + " elements");
 }
 
 int run_fp32_reduction() {
   std::string error;
   if (!ensure_device(error)) return emit(Status::Fail, error);
-  constexpr std::size_t n = 1U << 20;
+  const std::size_t n = (1U << 20) * static_cast<std::size_t>(workload_scale());
   constexpr unsigned int threads = 256;
   const std::size_t blocks = (n + threads - 1) / threads;
   std::vector<float> host(n, 1.25f), partials(blocks);
@@ -652,13 +729,13 @@ int run_fp32_reduction() {
   const double sum = std::accumulate(partials.begin(), partials.end(), 0.0);
   const double expected = static_cast<double>(n) * 1.25;
   if (std::fabs(sum - expected) > 0.5) return emit(Status::Fail, "FP32 block reduction sum mismatch");
-  return emit(Status::Pass, "shared-memory block reductions matched the host sum over 1,048,576 values");
+  return emit(Status::Pass, "shared-memory block reductions matched the host sum over " + std::to_string(n) + " values");
 }
 
 int run_shared_memory() {
   std::string error;
   if (!ensure_device(error)) return emit(Status::Fail, error);
-  constexpr std::size_t n = 1U << 16;
+  const std::size_t n = (1U << 16) * static_cast<std::size_t>(workload_scale());
   std::vector<float> host(n, 2.0f), result(n);
   DeviceBuffer<float> input(n), output(n);
   if (input.status() != hipSuccess || output.status() != hipSuccess) return emit(Status::Fail, "shared-memory kernel buffer allocation failed");
@@ -676,7 +753,7 @@ int run_shared_memory() {
 int run_f16() {
   std::string error;
   if (!ensure_device(error)) return emit(Status::Fail, error);
-  constexpr std::size_t n = 1U << 16;
+  const std::size_t n = (1U << 16) * static_cast<std::size_t>(workload_scale());
   const std::size_t bytes = n * sizeof(__half);
   std::vector<__half> a(n, __float2half(1.5f)), b(n, __float2half(2.25f)), c(n);
   DeviceBuffer<__half> da(n), db(n), dc(n);
@@ -693,7 +770,7 @@ int run_f16() {
   if (status == hipSuccess) status = hipMemcpy(c.data(), dc.get(), bytes, hipMemcpyDeviceToHost);
   if (status != hipSuccess) return emit(Status::Fail, hip_error("FP16 kernel/copy", status));
   for (const __half value : c) if (std::fabs(__half2float(value) - 3.75f) > 0.002f) return emit(Status::Fail, "FP16 vector add produced an incorrect value");
-  return emit(Status::Pass, "FP16 vector add verified across 65,536 elements");
+  return emit(Status::Pass, "FP16 vector add verified across " + std::to_string(n) + " elements");
 }
 
 int run_bf16() {
@@ -865,7 +942,7 @@ int run_f64() {
 int run_atomic() {
   std::string error;
   if (!ensure_device(error)) return emit(Status::Fail, error);
-  constexpr int count = 1 << 20;
+  const int count = (1 << 20) * workload_scale();
   DeviceBuffer<unsigned int> value(1);
   if (value.status() != hipSuccess) return emit(Status::Fail, hip_error("atomic test allocation", value.status()));
   const unsigned int zero = 0;
@@ -878,7 +955,7 @@ int run_atomic() {
   if (status == hipSuccess) status = hipMemcpy(&got, value.get(), sizeof(got), hipMemcpyDeviceToHost);
   if (status != hipSuccess) return emit(Status::Fail, hip_error("atomic kernel/copy", status));
   if (got != static_cast<unsigned int>(count)) return emit(Status::Fail, "global 32-bit atomicAdd result mismatch");
-  return emit(Status::Pass, "1,048,576 global 32-bit atomic increments matched exactly");
+  return emit(Status::Pass, std::to_string(count) + " global 32-bit atomic increments matched exactly");
 }
 
 int run_atomic64() {
@@ -888,7 +965,7 @@ int run_atomic64() {
   hipError_t status = hipGetDeviceProperties(&prop, 0);
   if (status != hipSuccess) return emit(Status::Fail, hip_error("hipGetDeviceProperties", status));
   if (!prop.arch.hasGlobalInt64Atomics) return emit(Status::Unsupported, "device reports no global 64-bit integer atomics");
-  constexpr int count = 1 << 16;
+  const int count = (1 << 16) * workload_scale();
   DeviceBuffer<unsigned long long> value(1);
   if (value.status() != hipSuccess) return emit(Status::Fail, hip_error("64-bit atomic allocation", value.status()));
   const unsigned long long zero = 0;
@@ -901,7 +978,7 @@ int run_atomic64() {
   if (status == hipSuccess) status = hipMemcpy(&got, value.get(), sizeof(got), hipMemcpyDeviceToHost);
   if (status != hipSuccess) return emit(Status::Fail, hip_error("64-bit atomic kernel/copy", status));
   if (got != static_cast<unsigned long long>(count)) return emit(Status::Fail, "global 64-bit atomicAdd result mismatch");
-  return emit(Status::Pass, "65,536 global 64-bit atomic increments matched exactly");
+  return emit(Status::Pass, std::to_string(count) + " global 64-bit atomic increments matched exactly");
 }
 
 int run_wave_shuffle() {
@@ -928,7 +1005,7 @@ int run_wave_shuffle() {
 int run_streams() {
   std::string error;
   if (!ensure_device(error)) return emit(Status::Fail, error);
-  constexpr std::size_t n = 1U << 16;
+  const std::size_t n = (1U << 16) * static_cast<std::size_t>(workload_scale());
   const std::size_t bytes = n * sizeof(float);
   std::vector<float> a(n, 1.0f), b(n, 2.0f), c(n, 3.0f), d(n, 4.0f), out_a(n), out_b(n);
   DeviceBuffer<float> da(n), db(n), dc(n), dd(n), doa(n), dob(n);
@@ -1133,7 +1210,7 @@ int run_bench_copy() {
   std::string error;
   if (!ensure_device(error)) return emit(Status::Fail, error);
   constexpr std::size_t bytes = 16ULL * 1024 * 1024;
-  constexpr int iterations = 64;
+  const int iterations = 64 * workload_scale();
   DeviceBuffer<unsigned char> source(bytes), target(bytes);
   if (source.status() != hipSuccess || target.status() != hipSuccess) return emit(Status::Fail, "could not allocate two 16 MiB buffers for copy benchmark");
   hipError_t status = hipMemset(source.get(), 0x5a, bytes);
@@ -1164,9 +1241,9 @@ int run_bench_copy() {
 int run_bench_compute() {
   std::string error;
   if (!ensure_device(error)) return emit(Status::Fail, error);
-  constexpr std::size_t n = 1U << 18;
+  const std::size_t n = (1U << 18) * static_cast<std::size_t>(workload_scale());
   constexpr int rounds = 256;
-  constexpr int iterations = 80;
+  const int iterations = 80 * workload_scale();
   const std::size_t bytes = n * sizeof(float);
   std::vector<float> host(n, 0.125f);
   DeviceBuffer<float> input(n), output(n);
@@ -1213,7 +1290,7 @@ int run_bench_transfer(bool host_to_device) {
   std::string error;
   if (!ensure_device(error)) return emit(Status::Fail, error);
   constexpr std::size_t bytes = 16ULL * 1024 * 1024;
-  constexpr int iterations = 32;
+  const int iterations = 32 * workload_scale();
   unsigned char* host = nullptr;
   hipError_t status = hipHostMalloc(&host, bytes, hipHostMallocDefault);
   if (status != hipSuccess) return emit(Status::Unsupported, hip_error("pinned bandwidth buffer", status));
@@ -1274,7 +1351,7 @@ int run_bench_transfer(bool host_to_device) {
 int run_bench_launch() {
   std::string error;
   if (!ensure_device(error)) return emit(Status::Fail, error);
-  constexpr int launches = 1000;
+  const int launches = 1000 * workload_scale();
   hipEvent_t start = nullptr, stop = nullptr;
   hipError_t status = hipEventCreate(&start);
   if (status == hipSuccess) status = hipEventCreate(&stop);
@@ -1302,6 +1379,313 @@ int run_bench_launch() {
   return emit(Status::Pass, out.str());
 }
 
+int run_device_attributes() {
+  std::string error;
+  if (!ensure_device(error)) return emit(Status::Fail, error);
+  hipDeviceProp_t prop{};
+  hipError_t status = hipGetDeviceProperties(&prop, 0);
+  int warp = 0, multiprocessors = 0;
+  if (status == hipSuccess) status = hipDeviceGetAttribute(&warp, hipDeviceAttributeWarpSize, 0);
+  if (status == hipSuccess) status = hipDeviceGetAttribute(&multiprocessors, hipDeviceAttributeMultiprocessorCount, 0);
+  if (status != hipSuccess) return emit(Status::Fail, hip_error("device attribute cross-check", status));
+  if (warp != prop.warpSize || multiprocessors != prop.multiProcessorCount || prop.totalGlobalMem == 0) {
+    return emit(Status::Fail, "HIP property structure and attribute queries disagree");
+  }
+  std::ostringstream out;
+  out << "attribute/property cross-check matched: wave=" << warp << ", compute units=" << multiprocessors
+      << ", visible memory=" << (prop.totalGlobalMem / (1024 * 1024)) << " MiB";
+  return emit(Status::Pass, out.str());
+}
+
+int run_pointer_range() {
+  std::string error;
+  if (!ensure_device(error)) return emit(Status::Fail, error);
+  constexpr std::size_t bytes = 2ULL * 1024 * 1024;
+  DeviceBuffer<unsigned char> buffer(bytes);
+  if (buffer.status() != hipSuccess) return emit(Status::Fail, hip_error("pointer-range allocation", buffer.status()));
+  void* base = nullptr;
+  std::size_t range = 0;
+  const hipError_t status = hipMemGetAddressRange(&base, &range, buffer.get());
+  if (status != hipSuccess) {
+    const Status result = status == hipErrorNotSupported ? Status::Unsupported : Status::Fail;
+    return emit(result, hip_error("hipMemGetAddressRange", status));
+  }
+  if (base != buffer.get() || range < bytes) return emit(Status::Fail, "reported allocation base or range is inconsistent");
+  return emit(Status::Pass, "HIP reported the allocated device pointer and its full 2 MiB range");
+}
+
+int run_memset_verify() {
+  std::string error;
+  if (!ensure_device(error)) return emit(Status::Fail, error);
+  const std::size_t bytes = 8ULL * workload_scale() * 1024 * 1024;
+  DeviceBuffer<unsigned char> device(bytes);
+  if (device.status() != hipSuccess) return emit(Status::Fail, hip_error("memset pattern allocation", device.status()));
+  std::vector<unsigned char> host(bytes);
+  for (const unsigned char pattern : {static_cast<unsigned char>(0x00), static_cast<unsigned char>(0xa5), static_cast<unsigned char>(0xff)}) {
+    hipError_t status = hipMemset(device.get(), pattern, bytes);
+    if (status == hipSuccess) status = hipDeviceSynchronize();
+    if (status == hipSuccess) status = hipMemcpy(host.data(), device.get(), bytes, hipMemcpyDeviceToHost);
+    if (status != hipSuccess) return emit(Status::Fail, hip_error("device memset and readback", status));
+    if (!std::all_of(host.begin(), host.end(), [pattern](unsigned char value) { return value == pattern; })) {
+      return emit(Status::Fail, "device memset pattern verification found a mismatched byte");
+    }
+  }
+  return emit(Status::Pass, "zero, alternating, and all-one byte patterns were fully read back and verified");
+}
+
+int run_pageable_copy() {
+  std::string error;
+  if (!ensure_device(error)) return emit(Status::Fail, error);
+  const std::size_t bytes = 1ULL * workload_scale() * 1024 * 1024;
+  std::vector<unsigned char> source(bytes), result(bytes);
+  for (std::size_t i = 0; i < bytes; ++i) source[i] = static_cast<unsigned char>((i * 73 + (i >> 5) + 19) & 0xff);
+  DeviceBuffer<unsigned char> device(bytes);
+  if (device.status() != hipSuccess) return emit(Status::Fail, hip_error("pageable-copy allocation", device.status()));
+  hipError_t status = hipMemcpy(device.get(), source.data(), bytes, hipMemcpyHostToDevice);
+  if (status == hipSuccess) status = hipMemcpy(result.data(), device.get(), bytes, hipMemcpyDeviceToHost);
+  if (status != hipSuccess) return emit(Status::Fail, hip_error("pageable H2D/D2H copies", status));
+  if (source != result) return emit(Status::Fail, "pageable-host byte sequence changed during round-trip");
+  return emit(Status::Pass, std::to_string(bytes / (1024 * 1024)) + " MiB of non-uniform pageable-host bytes round-tripped exactly");
+}
+
+int run_fp32_dot() {
+  std::string error;
+  if (!ensure_device(error)) return emit(Status::Fail, error);
+  const std::size_t n = (1U << 18) * static_cast<std::size_t>(workload_scale());
+  constexpr unsigned int threads = 256;
+  const std::size_t blocks = (n + threads - 1) / threads;
+  std::vector<float> a(n), b(n), partials(blocks);
+  for (std::size_t i = 0; i < n; ++i) {
+    a[i] = static_cast<float>(static_cast<int>(i % 101) - 50) * 0.03125f;
+    b[i] = static_cast<float>(static_cast<int>(i % 67) - 33) * 0.0625f;
+  }
+  DeviceBuffer<float> da(n), db(n), dp(blocks);
+  if (da.status() != hipSuccess || db.status() != hipSuccess || dp.status() != hipSuccess) return emit(Status::Fail, "FP32 dot-product allocation failed");
+  hipError_t status = hipMemcpy(da.get(), a.data(), n * sizeof(float), hipMemcpyHostToDevice);
+  if (status == hipSuccess) status = hipMemcpy(db.get(), b.data(), n * sizeof(float), hipMemcpyHostToDevice);
+  if (status == hipSuccess) {
+    dot_product_blocks<<<static_cast<unsigned int>(blocks), threads>>>(da.get(), db.get(), dp.get(), n);
+    status = hipGetLastError();
+  }
+  if (status == hipSuccess) status = hipDeviceSynchronize();
+  if (status == hipSuccess) status = hipMemcpy(partials.data(), dp.get(), blocks * sizeof(float), hipMemcpyDeviceToHost);
+  if (status != hipSuccess) return emit(Status::Fail, hip_error("FP32 dot-product kernel/copy", status));
+  double expected = 0.0;
+  for (std::size_t i = 0; i < n; ++i) expected += static_cast<double>(a[i]) * b[i];
+  const double got = std::accumulate(partials.begin(), partials.end(), 0.0);
+  if (std::fabs(got - expected) > std::max(0.5, std::fabs(expected) * 1e-5)) return emit(Status::Fail, "FP32 dot-product reduction differed from host reference");
+  return emit(Status::Pass, "blockwise FP32 dot product matched a double-precision host reference over " + std::to_string(n) + " pairs");
+}
+
+int run_fp32_axpy() {
+  std::string error;
+  if (!ensure_device(error)) return emit(Status::Fail, error);
+  const std::size_t n = (1U << 17) * static_cast<std::size_t>(workload_scale());
+  const std::size_t bytes = n * sizeof(float);
+  constexpr float alpha = 1.75f;
+  std::vector<float> x(n), y(n), out(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    x[i] = static_cast<float>(i % 503) * 0.015625f;
+    y[i] = static_cast<float>(i % 127) * -0.03125f;
+  }
+  DeviceBuffer<float> dx(n), dy(n), dout(n);
+  if (dx.status() != hipSuccess || dy.status() != hipSuccess || dout.status() != hipSuccess) return emit(Status::Fail, "AXPY buffer allocation failed");
+  hipError_t status = hipMemcpy(dx.get(), x.data(), bytes, hipMemcpyHostToDevice);
+  if (status == hipSuccess) status = hipMemcpy(dy.get(), y.data(), bytes, hipMemcpyHostToDevice);
+  if (status == hipSuccess) {
+    axpy_f32<<<static_cast<unsigned int>((n + 255) / 256), 256>>>(dx.get(), dy.get(), dout.get(), alpha, n);
+    status = hipGetLastError();
+  }
+  if (status == hipSuccess) status = hipDeviceSynchronize();
+  if (status == hipSuccess) status = hipMemcpy(out.data(), dout.get(), bytes, hipMemcpyDeviceToHost);
+  if (status != hipSuccess) return emit(Status::Fail, hip_error("FP32 AXPY kernel/copy", status));
+  for (std::size_t i = 0; i < n; ++i) if (std::fabs(out[i] - (alpha * x[i] + y[i])) > 1e-5f) return emit(Status::Fail, "FP32 AXPY output mismatch");
+  return emit(Status::Pass, "FP32 y = 1.75*x + y matched host values for " + std::to_string(n) + " elements");
+}
+
+int run_int32_bitwise() {
+  std::string error;
+  if (!ensure_device(error)) return emit(Status::Fail, error);
+  const std::size_t n = (1U << 17) * static_cast<std::size_t>(workload_scale());
+  const std::size_t bytes = n * sizeof(unsigned int);
+  std::vector<unsigned int> a(n), b(n), out(n);
+  for (std::size_t i = 0; i < n; ++i) { a[i] = static_cast<unsigned int>(i * 2654435761U); b[i] = static_cast<unsigned int>((i + 17) * 2246822519U); }
+  DeviceBuffer<unsigned int> da(n), db(n), dout(n);
+  if (da.status() != hipSuccess || db.status() != hipSuccess || dout.status() != hipSuccess) return emit(Status::Fail, "integer bitwise allocation failed");
+  hipError_t status = hipMemcpy(da.get(), a.data(), bytes, hipMemcpyHostToDevice);
+  if (status == hipSuccess) status = hipMemcpy(db.get(), b.data(), bytes, hipMemcpyHostToDevice);
+  if (status == hipSuccess) {
+    integer_bitwise32<<<static_cast<unsigned int>((n + 255) / 256), 256>>>(da.get(), db.get(), dout.get(), n);
+    status = hipGetLastError();
+  }
+  if (status == hipSuccess) status = hipDeviceSynchronize();
+  if (status == hipSuccess) status = hipMemcpy(out.data(), dout.get(), bytes, hipMemcpyDeviceToHost);
+  if (status != hipSuccess) return emit(Status::Fail, hip_error("integer bitwise kernel/copy", status));
+  for (std::size_t i = 0; i < n; ++i) if (out[i] != ((a[i] ^ b[i]) | (a[i] & (b[i] << 1)))) return emit(Status::Fail, "integer XOR/AND/shift result mismatch");
+  return emit(Status::Pass, "unsigned XOR, AND, and shift results matched the host reference for " + std::to_string(n) + " elements");
+}
+
+int run_fp64_multiply() {
+  std::string error;
+  if (!ensure_device(error)) return emit(Status::Fail, error);
+  const std::size_t n = (1U << 15) * static_cast<std::size_t>(workload_scale());
+  const std::size_t bytes = n * sizeof(double);
+  std::vector<double> a(n), b(n), out(n);
+  for (std::size_t i = 0; i < n; ++i) { a[i] = static_cast<double>(i % 4093) * 0.001; b[i] = static_cast<double>(i % 257) * -0.003; }
+  DeviceBuffer<double> da(n), db(n), dout(n);
+  if (da.status() != hipSuccess || db.status() != hipSuccess || dout.status() != hipSuccess) return emit(Status::Fail, "FP64 multiply allocation failed");
+  hipError_t status = hipMemcpy(da.get(), a.data(), bytes, hipMemcpyHostToDevice);
+  if (status == hipSuccess) status = hipMemcpy(db.get(), b.data(), bytes, hipMemcpyHostToDevice);
+  if (status == hipSuccess) { multiply_f64<<<static_cast<unsigned int>((n + 255) / 256), 256>>>(da.get(), db.get(), dout.get(), n); status = hipGetLastError(); }
+  if (status == hipSuccess) status = hipDeviceSynchronize();
+  if (status == hipSuccess) status = hipMemcpy(out.data(), dout.get(), bytes, hipMemcpyDeviceToHost);
+  if (status != hipSuccess) return emit(Status::Fail, hip_error("FP64 multiply kernel/copy", status));
+  for (std::size_t i = 0; i < n; ++i) if (std::fabs(out[i] - a[i] * b[i]) > 1e-12) return emit(Status::Fail, "FP64 multiplication result mismatch");
+  return emit(Status::Pass, "FP64 multiplication matched host results for " + std::to_string(n) + " elements");
+}
+
+int run_grid_2d() {
+  std::string error;
+  if (!ensure_device(error)) return emit(Status::Fail, error);
+  constexpr std::size_t width = 513;
+  const std::size_t height = 129ULL * workload_scale();
+  const std::size_t n = width * height;
+  std::vector<float> host(n);
+  DeviceBuffer<float> output(n);
+  if (output.status() != hipSuccess) return emit(Status::Fail, "2D grid output allocation failed");
+  const dim3 block(16, 16);
+  const dim3 grid(static_cast<unsigned int>((width + block.x - 1) / block.x), static_cast<unsigned int>((height + block.y - 1) / block.y));
+  write_grid_2d<<<grid, block>>>(output.get(), width, height);
+  hipError_t status = hipGetLastError();
+  if (status == hipSuccess) status = hipDeviceSynchronize();
+  if (status == hipSuccess) status = hipMemcpy(host.data(), output.get(), n * sizeof(float), hipMemcpyDeviceToHost);
+  if (status != hipSuccess) return emit(Status::Fail, hip_error("2D grid kernel/copy", status));
+  for (std::size_t y = 0; y < height; ++y) for (std::size_t x = 0; x < width; ++x) {
+    const float expected = static_cast<float>(x) * 0.5f + static_cast<float>(y) * 2.0f;
+    if (host[y * width + x] != expected) return emit(Status::Fail, "two-dimensional grid index mapping mismatch");
+  }
+  return emit(Status::Pass, "2D block/grid indexing and edge bounds matched for " + std::to_string(n) + " output cells");
+}
+
+int run_event_kernel() {
+  std::string error;
+  if (!ensure_device(error)) return emit(Status::Fail, error);
+  DeviceBuffer<float> value(1);
+  if (value.status() != hipSuccess) return emit(Status::Fail, hip_error("event-kernel scalar allocation", value.status()));
+  hipEvent_t start = nullptr, stop = nullptr;
+  hipError_t status = hipEventCreate(&start);
+  if (status == hipSuccess) status = hipEventCreate(&stop);
+  if (status == hipSuccess) status = hipEventRecord(start, nullptr);
+  if (status == hipSuccess) { set_scalar<<<1, 1>>>(value.get(), 42.5f); status = hipGetLastError(); }
+  if (status == hipSuccess) status = hipEventRecord(stop, nullptr);
+  if (status == hipSuccess) status = hipEventSynchronize(stop);
+  float ms = 0.0f;
+  if (status == hipSuccess) status = hipEventElapsedTime(&ms, start, stop);
+  float got = 0.0f;
+  if (status == hipSuccess) status = hipMemcpy(&got, value.get(), sizeof(got), hipMemcpyDeviceToHost);
+  if (start) (void)hipEventDestroy(start);
+  if (stop) (void)hipEventDestroy(stop);
+  if (status != hipSuccess) return emit(Status::Fail, hip_error("kernel event timing/readback", status));
+  if (got != 42.5f || !std::isfinite(ms) || ms < 0.0f) return emit(Status::Fail, "kernel event timing or output validation failed");
+  std::ostringstream out;
+  out << "event bracketed a real scalar kernel and readback matched (" << std::fixed << std::setprecision(4) << ms << " ms)";
+  return emit(Status::Pass, out.str());
+}
+
+int run_shared_dynamic() {
+  std::string error;
+  if (!ensure_device(error)) return emit(Status::Fail, error);
+  const std::size_t n = (1U << 18) * static_cast<std::size_t>(workload_scale());
+  constexpr unsigned int threads = 256;
+  const std::size_t blocks = (n + threads - 1) / threads;
+  std::vector<float> host(n, 0.75f), partials(blocks);
+  DeviceBuffer<float> input(n), output(blocks);
+  if (input.status() != hipSuccess || output.status() != hipSuccess) return emit(Status::Fail, "dynamic shared-memory allocation failed");
+  hipError_t status = hipMemcpy(input.get(), host.data(), n * sizeof(float), hipMemcpyHostToDevice);
+  if (status == hipSuccess) { reduce_dynamic_shared<<<static_cast<unsigned int>(blocks), threads, threads * sizeof(float)>>>(input.get(), output.get(), n); status = hipGetLastError(); }
+  if (status == hipSuccess) status = hipDeviceSynchronize();
+  if (status == hipSuccess) status = hipMemcpy(partials.data(), output.get(), blocks * sizeof(float), hipMemcpyDeviceToHost);
+  if (status != hipSuccess) return emit(Status::Fail, hip_error("dynamic shared-memory reduction", status));
+  const double sum = std::accumulate(partials.begin(), partials.end(), 0.0);
+  if (std::fabs(sum - static_cast<double>(n) * 0.75) > 0.5) return emit(Status::Fail, "dynamic shared-memory reduction sum mismatch");
+  return emit(Status::Pass, "runtime-sized shared memory and block barriers reduced " + std::to_string(n) + " values correctly");
+}
+
+int run_atomic_cas() {
+  std::string error;
+  if (!ensure_device(error)) return emit(Status::Fail, error);
+  const int scale = workload_scale();
+  const int count = (1 << 16) * (scale == 8 ? 4 : (scale == 4 ? 2 : 1));
+  DeviceBuffer<unsigned int> value(1);
+  if (value.status() != hipSuccess) return emit(Status::Fail, hip_error("CAS atomic allocation", value.status()));
+  const unsigned int zero = 0;
+  hipError_t status = hipMemcpy(value.get(), &zero, sizeof(zero), hipMemcpyHostToDevice);
+  if (status == hipSuccess) { increment_compare_swap<<<(count + 255) / 256, 256>>>(value.get(), count); status = hipGetLastError(); }
+  if (status == hipSuccess) status = hipDeviceSynchronize();
+  unsigned int got = 0;
+  if (status == hipSuccess) status = hipMemcpy(&got, value.get(), sizeof(got), hipMemcpyDeviceToHost);
+  if (status != hipSuccess) return emit(Status::Fail, hip_error("compare-and-swap kernel/copy", status));
+  if (got != static_cast<unsigned int>(count)) return emit(Status::Fail, "CAS contention counter did not equal the submitted thread count");
+  return emit(Status::Pass, std::to_string(count) + " contending compare-and-swap increments completed exactly");
+}
+
+int run_launch_3d() {
+  std::string error;
+  if (!ensure_device(error)) return emit(Status::Fail, error);
+  const unsigned int scale = static_cast<unsigned int>(workload_scale());
+  const unsigned int width = 16 * scale, height = 12, depth = 8;
+  const std::size_t n = static_cast<std::size_t>(width) * height * depth;
+  std::vector<unsigned int> host(n);
+  DeviceBuffer<unsigned int> output(n);
+  if (output.status() != hipSuccess) return emit(Status::Fail, "3D grid allocation failed");
+  const dim3 block(4, 4, 4);
+  const dim3 grid((width + 3) / 4, (height + 3) / 4, (depth + 3) / 4);
+  write_grid_3d<<<grid, block>>>(output.get(), width, height, depth);
+  hipError_t status = hipGetLastError();
+  if (status == hipSuccess) status = hipDeviceSynchronize();
+  if (status == hipSuccess) status = hipMemcpy(host.data(), output.get(), n * sizeof(unsigned int), hipMemcpyDeviceToHost);
+  if (status != hipSuccess) return emit(Status::Fail, hip_error("3D grid kernel/copy", status));
+  for (unsigned int z = 0; z < depth; ++z) for (unsigned int y = 0; y < height; ++y) for (unsigned int x = 0; x < width; ++x) {
+    const std::size_t index = (static_cast<std::size_t>(z) * height + y) * width + x;
+    if (host[index] != x + 3U * y + 7U * z) return emit(Status::Fail, "3D grid index mapping mismatch");
+  }
+  return emit(Status::Pass, "3D thread/block coordinates and bounds mapped correctly across " + std::to_string(n) + " elements");
+}
+
+int run_streams_three() {
+  std::string error;
+  if (!ensure_device(error)) return emit(Status::Fail, error);
+  DeviceBuffer<float> a(1), b(1), c(1);
+  if (a.status() != hipSuccess || b.status() != hipSuccess || c.status() != hipSuccess) return emit(Status::Fail, "three-stream scalar allocations failed");
+  hipStream_t streams[3]{};
+  hipError_t status = hipSuccess;
+  for (auto& stream : streams) { status = hipStreamCreateWithFlags(&stream, hipStreamNonBlocking); if (status != hipSuccess) break; }
+  if (status == hipSuccess) { set_scalar<<<1, 1, 0, streams[0]>>>(a.get(), 11.0f); status = hipGetLastError(); }
+  if (status == hipSuccess) { set_scalar<<<1, 1, 0, streams[1]>>>(b.get(), 22.0f); status = hipGetLastError(); }
+  if (status == hipSuccess) { set_scalar<<<1, 1, 0, streams[2]>>>(c.get(), 33.0f); status = hipGetLastError(); }
+  for (auto stream : streams) if (stream && status == hipSuccess) status = hipStreamSynchronize(stream);
+  float values[3]{};
+  if (status == hipSuccess) status = hipMemcpy(&values[0], a.get(), sizeof(float), hipMemcpyDeviceToHost);
+  if (status == hipSuccess) status = hipMemcpy(&values[1], b.get(), sizeof(float), hipMemcpyDeviceToHost);
+  if (status == hipSuccess) status = hipMemcpy(&values[2], c.get(), sizeof(float), hipMemcpyDeviceToHost);
+  for (auto stream : streams) if (stream) (void)hipStreamDestroy(stream);
+  if (status != hipSuccess) return emit(Status::Fail, hip_error("three-stream launch/synchronize", status));
+  if (values[0] != 11.0f || values[1] != 22.0f || values[2] != 33.0f) return emit(Status::Fail, "three independent stream outputs did not match");
+  return emit(Status::Pass, "three independent non-blocking streams launched, synchronized, and returned distinct results");
+}
+
+int run_launch_error_state() {
+  std::string error;
+  if (!ensure_device(error)) return emit(Status::Fail, error);
+  noop_kernel<<<1, 1>>>();
+  hipError_t status = hipPeekAtLastError();
+  if (status == hipSuccess) status = hipGetLastError();
+  if (status == hipSuccess) status = hipDeviceSynchronize();
+  if (status != hipSuccess) return emit(Status::Fail, hip_error("valid kernel launch error-state query", status));
+  if (hipGetLastError() != hipSuccess) return emit(Status::Fail, "HIP last-error state was not clear after a valid launch");
+  return emit(Status::Pass, "peek/get last-error APIs reported success and cleared state after a valid kernel");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1312,11 +1696,15 @@ int main(int argc, char** argv) {
     const std::string check = argv[2];
     if (check == "runtime") return run_runtime();
     if (check == "device-limits") return run_device_limits();
+    if (check == "device-attributes") return run_device_attributes();
     if (check == "device-inventory") return run_device_inventory();
     if (check == "api-versions") return run_api_versions();
     if (check == "memory-info") return run_memory_info();
-    if (check == "memory-integrity") return run_memory_integrity(64ULL * 1024 * 1024);
-    if (check == "memory-integrity-light") return run_memory_integrity(4ULL * 1024 * 1024);
+    if (check == "memory-integrity") return run_memory_integrity(16ULL * workload_scale() * 1024 * 1024);
+    if (check == "memory-integrity-light") return run_memory_integrity(8ULL * workload_scale() * 1024 * 1024);
+    if (check == "pointer-range") return run_pointer_range();
+    if (check == "memset-verify") return run_memset_verify();
+    if (check == "pageable-copy") return run_pageable_copy();
     if (check == "memcpy-2d") return run_memcpy_2d();
     if (check == "memcpy-3d") return run_memcpy_3d();
     if (check == "host-register") return run_host_register();
@@ -1327,6 +1715,17 @@ int main(int argc, char** argv) {
     if (check == "managed-memory") return run_managed_memory();
     if (check == "async-copy") return run_async_copy();
     if (check == "fp32") return run_f32();
+    if (check == "fp32-dot") return run_fp32_dot();
+    if (check == "fp32-axpy") return run_fp32_axpy();
+    if (check == "int32-bitwise") return run_int32_bitwise();
+    if (check == "fp64-multiply") return run_fp64_multiply();
+    if (check == "shared-dynamic") return run_shared_dynamic();
+    if (check == "atomic-cas") return run_atomic_cas();
+    if (check == "grid-2d") return run_grid_2d();
+    if (check == "event-kernel") return run_event_kernel();
+    if (check == "launch-3d") return run_launch_3d();
+    if (check == "streams-three") return run_streams_three();
+    if (check == "launch-error-state") return run_launch_error_state();
     if (check == "fp32-reduction") return run_fp32_reduction();
     if (check == "shared-memory") return run_shared_memory();
     if (check == "fp16") return run_f16();
