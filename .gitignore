@@ -30,3 +30,7 @@
 *.exe
 *.out
 *.app
+
+# ROCm checker build output and local machine reports
+/target/
+/reports/
