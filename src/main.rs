@@ -115,7 +115,6 @@ enum Kind {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
-    Select,
     Light,
     Normal,
     Heavy,
@@ -169,7 +168,7 @@ fn parse_options() -> Result<Options, String> {
     let mut output_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("reports");
     let mut json_path = None;
     let mut report_path = None;
-    let mut mode = Mode::Select;
+    let mut mode = Mode::Heavy;
     let mut model = None;
     let mut show_help = false;
     while let Some(arg) = args.next() {
@@ -208,13 +207,12 @@ fn parse_options() -> Result<Options, String> {
 fn print_help() {
     println!(
         "check-rocm: Windows ROCm/HIP diagnostic for Radeon 780M (gfx1103)\n\
-Usage: run.bat [--light|--normal|--heavy] [--sdk-root PATH] [--output-dir PATH]\n\
+Usage: run.bat [--light|--normal] [--sdk-root PATH] [--output-dir PATH]\n\
                [--json PATH] [--report PATH] [--model LOCAL_GGUF]\n\
 \n\
-No mode argument opens the selection menu; non-interactive runs use normal.\n\
+No mode argument runs all 102 checks.\n\
 --light     Run 35 quick checks; remaining checks show UNRUN.\n\
---normal    Run the standard 65 checks (default).\n\
---heavy     Run all 102 checks, including additional bounded diagnostics.\n\
+--normal    Run 65 checks.\n\
 --sdk-root  ROCm Python SDK root (default: C:\\ROCm-Test).\n\
 --model     Optional local GGUF model for a short llama.cpp HIP inference check.\n\
              No model is downloaded. Models larger than 2 GiB are not run.\n\
@@ -222,30 +220,6 @@ No mode argument opens the selection menu; non-interactive runs use normal.\n\
 --report    Override the Markdown report path.\n\
 --output-dir Default report folder is <project>\\reports."
     );
-}
-
-fn choose_mode() -> Mode {
-    if !std::io::stdin().is_terminal() {
-        return Mode::Normal;
-    }
-    println!("\n実行モードを選択してください:");
-    println!("  1) 重い  — 102項目");
-    println!("  2) 通常  — 65項目 (既定)");
-    println!("  3) 軽い  — 35項目");
-    loop {
-        print!("選択 [2]: ");
-        let _ = std::io::stdout().flush();
-        let mut choice = String::new();
-        if std::io::stdin().read_line(&mut choice).is_err() {
-            return Mode::Normal;
-        }
-        match choice.trim() {
-            "1" => return Mode::Heavy,
-            "" | "2" => return Mode::Normal,
-            "3" => return Mode::Light,
-            _ => println!("1、2、3のいずれかを選んでください。"),
-        }
-    }
 }
 
 #[cfg(windows)]
@@ -965,7 +939,6 @@ fn is_heavy_only(task: &Task) -> bool {
 
 fn is_enabled(mode: Mode, task: &Task) -> bool {
     match mode {
-        Mode::Select => true,
         Mode::Light => is_light_task(task),
         Mode::Normal => !is_heavy_only(task),
         Mode::Heavy => true,
@@ -973,7 +946,7 @@ fn is_enabled(mode: Mode, task: &Task) -> bool {
 }
 
 fn main() {
-    let mut options = match parse_options() {
+    let options = match parse_options() {
         Ok(options) => options,
         Err(error) => {
             eprintln!("{error}\nUse --help for options.");
@@ -984,10 +957,6 @@ fn main() {
         print_help();
         return;
     }
-    if options.mode == Mode::Select {
-        options.mode = choose_mode();
-    }
-
     configure_sdk_path(&options.sdk_root);
     let tasks = make_tasks();
     let total = tasks.len();
@@ -1006,7 +975,6 @@ fn main() {
     for task in &tasks {
         if !is_enabled(options.mode, task) {
             let detail = match options.mode {
-                Mode::Select => unreachable!("selection menu resolves the mode"),
                 Mode::Light => "not run in light mode; excluded from score",
                 Mode::Normal => "heavy-only check; excluded from score in normal mode",
                 Mode::Heavy => unreachable!("heavy mode runs every task"),
@@ -1446,7 +1414,7 @@ fn run_hip_backend(check: &str, sdk_root: &Path, progress: Progress, mode: Mode)
             "CHECK_ROCM_PROFILE",
             match mode {
                 Mode::Light => "light",
-                Mode::Select | Mode::Normal => "normal",
+                Mode::Normal => "normal",
                 Mode::Heavy => "heavy",
             },
         );
@@ -1791,7 +1759,6 @@ fn start_live_ui(
     let interactive =
         std::io::stdin().is_terminal() && std::io::stdout().is_terminal() && enable_ansi_console();
     let mode_name = match mode {
-        Mode::Select => "select",
         Mode::Light => "light",
         Mode::Normal => "normal",
         Mode::Heavy => "heavy",
