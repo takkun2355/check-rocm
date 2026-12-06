@@ -249,14 +249,15 @@ fn choose_mode() -> Mode {
 }
 
 #[cfg(windows)]
-fn wait_for_key_if_interactive() {
+fn wait_for_key_if_interactive(checks: &[Check]) {
     if !std::io::stdin().is_terminal() {
         return;
     }
-    print!("\n何かキーを入力して終了してください...（l = 全ログを表示）: ");
+    print!("\n何かキーを入力して終了してください...（l = 全検証結果と全ログを表示）: ");
     let _ = std::io::stdout().flush();
     let key = unsafe { _getch() };
     if key == b'l' as i32 || key == b'L' as i32 {
+        print_check_results(checks);
         print_run_log();
         print!("\nログを確認したら、何かキーを押して終了してください...");
         let _ = std::io::stdout().flush();
@@ -340,13 +341,14 @@ extern "C" {
 }
 
 #[cfg(not(windows))]
-fn wait_for_key_if_interactive() {
+fn wait_for_key_if_interactive(checks: &[Check]) {
     if std::io::stdin().is_terminal() {
-        print!("\n何かキーを入力して終了してください...（l = 全ログを表示）: ");
+        print!("\n何かキーを入力して終了してください...（l = 全検証結果と全ログを表示）: ");
         let _ = std::io::stdout().flush();
         let mut key = [0_u8; 1];
         let _ = std::io::stdin().read(&mut key);
         if key[0] == b'l' || key[0] == b'L' {
+            print_check_results(checks);
             print_run_log();
             print!("\nログを確認したら、何かキーを押して終了してください...");
             let _ = std::io::stdout().flush();
@@ -1065,8 +1067,16 @@ fn main() {
     stop_live_ui(ui_handle, interactive_ui);
     let summary = summarize(&checks);
     let duration = start.elapsed();
-    print_summary(&summary, &checks, duration);
-    print_check_results(&checks);
+    let completed_selected = checks
+        .iter()
+        .filter(|check| check.status != Status::Unrun)
+        .count();
+    log_event(format!(
+        "Selected checks completed: {completed_selected}/{run_count}; catalog rows: {}/{}",
+        checks.len(),
+        total
+    ));
+    print_summary(&summary, &checks, duration, run_count);
 
     let stamp = generated
         .replace('-', "")
@@ -1117,7 +1127,7 @@ fn main() {
     log_event(format!("Markdown report: {}", report_path.display()));
 
     cleanup_hip_backend();
-    wait_for_key_if_interactive();
+    wait_for_key_if_interactive(&checks);
 
     if summary.fail > 0 {
         std::process::exit(1);
@@ -1892,24 +1902,26 @@ fn render_live_ui(rendered_finished: &mut usize) {
     );
     print!("\x1b[5;1H状態: {}\x1b[K", one_line(&ui.message));
     let visible = 14usize;
+    let completed = ui.finished.len();
     print!(
-        "\x1b[6;1H完了した検証: {}/{} | 画面表示は先頭14件（残りは結果画面）\x1b[K",
-        ui.finished.len(),
+        "\x1b[6;1H検査 {current_index:02}/{:02} | 完了 {completed:02} 件 | 完了結果の最新14件\x1b[K",
         ui.total
     );
-    let visible_finished = ui.finished.len().min(visible);
-    for index in *rendered_finished..visible_finished {
-        let row = &ui.finished[index];
-        print!(
-            "\x1b[{};1H  {}[{}]{reset} {grey}{}: {}{reset}\x1b[K",
-            7 + index,
-            status_color(row.status),
-            status_label(row.status),
-            short_category(&row.category),
-            one_line(&row.title)
-        );
+    if completed != *rendered_finished {
+        print!("\x1b[7;1H\x1b[J");
+        let first_visible = completed.saturating_sub(visible);
+        for (offset, row) in ui.finished.iter().skip(first_visible).enumerate() {
+            print!(
+                "\x1b[{};1H  {}[{}]{reset} {grey}{}: {}{reset}\x1b[K",
+                7 + offset,
+                status_color(row.status),
+                status_label(row.status),
+                short_category(&row.category),
+                one_line(&row.title)
+            );
+        }
+        *rendered_finished = completed;
     }
-    *rendered_finished = visible_finished;
     let _ = std::io::stdout().flush();
 }
 
@@ -2109,7 +2121,7 @@ fn rating_for(score: Option<f64>) -> &'static str {
     }
 }
 
-fn print_summary(summary: &Summary, checks: &[Check], duration: Duration) {
+fn print_summary(summary: &Summary, checks: &[Check], duration: Duration, selected_count: usize) {
     let colored = std::io::stdout().is_terminal();
     let rating_color = if !colored {
         ""
@@ -2125,6 +2137,12 @@ fn print_summary(summary: &Summary, checks: &[Check], duration: Duration) {
     };
     let reset = if colored { "\x1b[0m" } else { "" };
     println!("=== 結果 ===");
+    let completed_selected = summary.pass + summary.fail + summary.unsupported + summary.na;
+    println!(
+        "選択検査の完了: {completed_selected}/{selected_count} 件 | カタログ: {}/{} 件",
+        checks.len(),
+        checks.len()
+    );
     match summary.score {
         Some(score) => println!(
             "評価: {rating_color}{}{reset}  |  {:.1}/100",

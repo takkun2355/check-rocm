@@ -17,6 +17,7 @@ if (-not (Test-Path -LiteralPath $Hipcc)) {
 }
 
 $env:ROCM_TEST_ROOT = $SdkRoot
+$env:CARGO_TARGET_DIR = Join-Path $ProjectRoot 'target\runner'
 $CoreBin = Join-Path $SdkRoot '.venv\Lib\site-packages\_rocm_sdk_core\bin'
 $LibraryBin = Join-Path $SdkRoot '.venv\Lib\site-packages\_rocm_sdk_libraries\bin'
 $LlvmBin = Join-Path $SdkRoot '.venv\Lib\site-packages\_rocm_sdk_core\lib\llvm\bin'
